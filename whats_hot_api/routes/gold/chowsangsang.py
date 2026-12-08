@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import html
-import json
 import re
+from datetime import datetime
+from typing import Any
 
 from starlette.requests import Request
 
@@ -14,10 +14,12 @@ from whats_hot_api.routes.gold._common import (
     gold_quote,
     gold_response,
 )
+from whats_hot_api.utils.get_time import CHINA_TZ
 from whats_hot_api.utils.http_client import get
 
 ROUTE_NAME = "chowsangsang"
-SOURCE_LINK = "https://cn.chowsangsang.com/gold-info"
+SOURCE_LINK = "https://cn.chowsangsang.com/gold-price/"
+_API_URL = "https://cn.chowsangsang.com/data/goldprice/goldprice-chn.json"
 
 ROUTE_META: dict = {
     "name": ROUTE_NAME,
@@ -27,53 +29,54 @@ ROUTE_META: dict = {
 }
 
 
-def _extract_prices(body: str) -> dict[str, dict]:
-    unescaped = html.unescape(body)
-    for match in re.finditer(r'\[\{"region"', unescaped):
-        segment = unescaped[match.start() :]
-        depth = 0
-        in_string = False
-        escaped = False
-        for index, char in enumerate(segment):
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                continue
-            if char == '"':
-                in_string = True
-            elif char == "[":
-                depth += 1
-            elif char == "]":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        rows = json.loads(segment[: index + 1])
-                    except json.JSONDecodeError:
-                        break
-                    return {
-                        str(row.get("type")): row
-                        for row in rows
-                        if isinstance(row, dict)
-                        and row.get("region") == "CHN"
-                        and row.get("currencyCode") == "RMB"
-                        and row.get("weightUnit") == "GM"
-                    }
-    return {}
+def _parse_entry_date(value: object) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    match = re.fullmatch(
+        r"(\d{2})/(\d{2})/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})",
+        text,
+    )
+    if match:
+        day, month, year, hour, minute, second = (int(p) for p in match.groups())
+        try:
+            return datetime(
+                year, month, day, hour, minute, second, tzinfo=CHINA_TZ
+            ).isoformat()
+        except ValueError:
+            return None
+    return text
+
+
+def _extract_prices(payload: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return {}
+    rates = payload.get("goldRates")
+    if not isinstance(rates, list):
+        return {}
+    rows: dict[str, dict[str, Any]] = {}
+    for row in rates:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("type") or "").strip()
+        if not code:
+            continue
+        rows[code] = {
+            "price": row.get("ptRate"),
+            "lastUpdateDate": _parse_entry_date(row.get("entryDate")),
+        }
+    return rows
 
 
 async def handle_route(request: Request, no_cache: bool = False) -> RouterData:
     result = await get(
-        url=SOURCE_LINK,
-        headers={**WEB_HEADERS, "Referer": "https://cn.chowsangsang.com/"},
+        url=_API_URL,
+        headers={**WEB_HEADERS, "Referer": SOURCE_LINK},
         no_cache=no_cache,
         ttl=GOLD_CACHE_TTL,
-        response_type="text",
+        response_type="json",
     )
-    rows = _extract_prices(str(result.data or ""))
+    rows = _extract_prices(result.data)
     jewellery_sell = rows.get("G_JW_SELL", {})
     jewellery_buyback = rows.get("G_JW_CNTPTBUY", {})
     jewellery_exchange = rows.get("G_JW_GPEXCH") or rows.get("007", {})

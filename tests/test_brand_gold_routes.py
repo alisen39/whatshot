@@ -305,78 +305,52 @@ async def test_caibai_keeps_supported_gold_retail_rows(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chowsangsang_pairs_sell_and_third_party_buyback(monkeypatch):
-    rows = [
-        {
-            "region": "CHN",
-            "type": "G_JW_SELL",
-            "price": "1307",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:00.000+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "G_JW_CNTPTBUY",
-            "price": "909",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T19:12:33.800+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "G_INGOT_SELL",
-            "price": "1147",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:07.000+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "G_INGOT_CNTPTBUY",
-            "price": "909",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T19:12:33.800+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "G_JW_GPEXCH",
-            "price": "1099",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:00.000+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "G_RFINGOT_SELL",
-            "price": "1147",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:02.000+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "PT950_JW_SELL",
-            "price": "678",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:05.000+08:00",
-        },
-        {
-            "region": "CHN",
-            "type": "PT950_JW_GPEXCH",
-            "price": "542",
-            "currencyCode": "RMB",
-            "weightUnit": "GM",
-            "lastUpdateDate": "2026-08-10T09:30:05.000+08:00",
-        },
-    ]
+    payload = {
+        "goldRates": [
+            {"type": "G_JW_SELL", "ptRate": 1307, "entryDate": "10/08/2026 09:30:00"},
+            {
+                "type": "G_JW_CNTPTBUY",
+                "ptRate": 909,
+                "entryDate": "10/08/2026 19:12:33",
+            },
+            {
+                "type": "G_INGOT_SELL",
+                "ptRate": 1147,
+                "entryDate": "10/08/2026 09:30:07",
+            },
+            {
+                "type": "G_INGOT_CNTPTBUY",
+                "ptRate": 909,
+                "entryDate": "10/08/2026 19:12:33",
+            },
+            {
+                "type": "G_JW_GPEXCH",
+                "ptRate": 1099,
+                "entryDate": "10/08/2026 09:30:00",
+            },
+            {
+                "type": "G_RFINGOT_SELL",
+                "ptRate": 1147,
+                "entryDate": "10/08/2026 09:30:02",
+            },
+            {
+                "type": "PT950_JW_SELL",
+                "ptRate": 678,
+                "entryDate": "10/08/2026 09:30:05",
+            },
+            {
+                "type": "PT950_JW_GPEXCH",
+                "ptRate": 542,
+                "entryDate": "10/08/2026 09:30:05",
+            },
+        ]
+    }
 
     request_kwargs = {}
 
     async def fake_get(**kwargs):
         request_kwargs.update(kwargs)
-        return _result(f"<script>{json.dumps(rows, ensure_ascii=False)}</script>")
+        return _result(payload)
 
     monkeypatch.setattr(chowsangsang, "get", fake_get)
     route_data = await chowsangsang.handle_route(
@@ -384,7 +358,8 @@ async def test_chowsangsang_pairs_sell_and_third_party_buyback(monkeypatch):
     )
 
     _assert_gold_response(route_data, "chowsangsang")
-    assert request_kwargs["headers"]["Referer"] == "https://cn.chowsangsang.com/"
+    assert request_kwargs["url"].endswith("/data/goldprice/goldprice-chn.json")
+    assert request_kwargs["headers"]["Referer"] == "https://cn.chowsangsang.com/gold-price/"
     assert "Mozilla/5.0" in request_kwargs["headers"]["User-Agent"]
     assert [item.id for item in route_data.data] == [
         "gold-jewellery",
