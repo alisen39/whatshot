@@ -322,8 +322,8 @@ class SchedulerApplication:
                 started_at=started_at,
                 attempt=attempt,
             )
-            await self._writer.call("record_run_started", run)
             try:
+                await self._writer.call("record_run_started", run)
                 async with asyncio.timeout(
                     self.config.scheduler.request_timeout_seconds
                 ):
@@ -361,6 +361,9 @@ class SchedulerApplication:
                 )
                 self._last_results[job.id] = result
                 return result
+            except asyncio.CancelledError:
+                await self._writer.call("interrupt_runs", run_key)
+                raise
             except Exception as exc:  # noqa: BLE001 - persist every job failure
                 last_error = exc
                 error_code = getattr(exc, "code", type(exc).__name__)

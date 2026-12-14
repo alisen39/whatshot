@@ -109,3 +109,26 @@ async def test_requests_during_a_retry_do_not_wait_for_the_ping(redis_env):
     assert not retry.done()
     release.set()
     await retry
+
+
+async def test_cancelled_ping_does_not_disable_future_connections(redis_env):
+    release = asyncio.Event()
+    redis_env.client.ping_results = [release, True]
+    cache = DualCache()
+    first = asyncio.create_task(cache.get("k"))
+    while not redis_env.client.pings:
+        await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await cache.set("k", CacheData("t", "ready"), 60)
+    assert redis_env.client.pings == 2
+    assert "k" in redis_env.client.store
+
+
+async def test_latest_memory_ignores_an_older_snapshot(monkeypatch):
+    monkeypatch.setattr(cache_mod.config, "REDIS_HOST", "")
+    cache = DualCache()
+    await cache.set_latest("k", CacheData("2026-12-14T10:01:00Z", "new"), 60)
+    await cache.set_latest("k", CacheData("2026-12-14T18:00:00+08:00", "old"), 60)
+    assert (await cache.get("k")).data == "new"

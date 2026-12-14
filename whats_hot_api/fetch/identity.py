@@ -8,7 +8,8 @@ one deterministic representation.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
 from urllib.parse import quote, urlencode
 
 BOARD_KEY_VERSION = 1
@@ -19,6 +20,17 @@ SUPPORTED_BOARD_DIMENSIONS = frozenset(
 
 class BoardIdentityError(ValueError):
     """A board identity contains an unsupported or ambiguous dimension."""
+
+
+def dimension_choices(metadata: Any) -> list[tuple[str, str]]:
+    if not isinstance(metadata, Mapping):
+        return []
+    choices = metadata.get("type")
+    if isinstance(choices, Mapping):
+        return [(str(value), str(label)) for value, label in choices.items()]
+    if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)):
+        return [(str(value), str(value)) for value in choices]
+    return []
 
 
 def canonical_board_key(

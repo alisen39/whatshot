@@ -107,6 +107,12 @@ GET  /api/v1/coverage
 `storage.enabled=false` 时只声明 `core-read`；启用历史存储后同时声明
 `history-read`。Backend Contract 不提供 Scheduler trigger、数据库路径或写操作。
 
+历史查询共用一个 DuckDB 读取线程，最多另有 32 个请求排队。排队和执行共用同一份超时预算。
+队列已满或查询超时，Backend 返回 HTTP 503 和 `retryable=true`。排队中的请求退出不会中断正在执行的查询。
+
+停机时被取消的采集任务记为 `failed`。进程异常退出后，下次启动会把遗留的 `running` 记录改为
+`failed` 并补写结束时间，已完成的任务保留原状态。
+
 ## 接入 MCP
 
 独立 MCP 的默认配置：

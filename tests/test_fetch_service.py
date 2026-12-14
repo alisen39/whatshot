@@ -243,3 +243,32 @@ def test_source_descriptor_uses_hot_for_no_type_route() -> None:
     assert source.types == ("hot",)
     assert source.default_type == "hot"
     assert source.data_path == "/demo/{type}"
+
+
+@pytest.mark.parametrize(("site", "path_type", "params"), [
+    ("github-trending-lang", "python", {"range": "yearly"}),
+    ("miyoushe", "1", {"game": "bad"}),
+    ("hellogithub", "hot", {"sort": "bad"}),
+])
+async def test_invalid_secondary_enums_are_client_errors(site, path_type, params):
+    from whats_hot_api.registry import discover_and_register_routes, fetch_service
+
+    discover_and_register_routes()
+    with pytest.raises(FetchInvalidRequestError) as error:
+        await fetch_service.fetch(FetchRequest(site=site, path_type=path_type, params=params))
+    assert error.value.status_code == 400
+
+
+async def test_epaper_empty_cache_returns_cache_miss(monkeypatch):
+    from whats_hot_api.registry import discover_and_register_routes, fetch_service
+    from whats_hot_api.routes.hotlist import politics_media
+
+    async def miss(*args):
+        raise CacheOnlyMiss("issue")
+
+    discover_and_register_routes()
+    monkeypatch.setattr(politics_media, "_fetch_html", miss)
+    with pytest.raises(FetchCacheMissError):
+        await fetch_service.fetch(FetchRequest(
+            site="politics-media", path_type="chinadaily-epaper", cache_policy=CachePolicy.ONLY,
+        ))

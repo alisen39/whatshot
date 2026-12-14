@@ -384,3 +384,40 @@ async def test_storage_disabled_scheduler_never_opens_database_or_fetches(
     assert fetch.requests == []
     assert database.exists() is False
     assert database.parent.exists() is False
+
+
+async def test_shutdown_and_restart_reconcile_running_tasks(tmp_path):
+    import asyncio
+    from dataclasses import replace
+
+    import duckdb
+
+    entered = asyncio.Event()
+
+    class Blocked(_FakeFetchService):
+        async def fetch(self, request):
+            entered.set()
+            await asyncio.Event().wait()
+
+    db = tmp_path / "shutdown.duckdb"
+    config = _config(db)
+    config = replace(config, scheduler=replace(config.scheduler, shutdown_grace_seconds=0.05))
+    scheduler = SchedulerApplication(config=config, fetch_service=Blocked())
+    await scheduler.start()
+    try:
+        scheduler.submit_trigger("demo-hot")
+        await asyncio.wait_for(entered.wait(), 2)
+    finally:
+        await scheduler.stop()
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute("""
+            SELECT status, error_code, finished_at IS NOT NULL FROM scheduler_runs
+        """).fetchone() == ("failed", "SCHEDULER_STOPPED", True)
+        # A killed daemon cannot execute the cancellation handler.
+        conn.execute("UPDATE scheduler_runs SET status='running', finished_at=NULL, error_code=NULL")
+    await scheduler.start()
+    await scheduler.stop()
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute("""
+            SELECT status, error_code, finished_at IS NOT NULL FROM scheduler_runs
+        """).fetchone() == ("failed", "SCHEDULER_STOPPED", True)

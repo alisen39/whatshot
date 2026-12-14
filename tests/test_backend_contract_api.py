@@ -692,3 +692,42 @@ def test_current_item_preserves_source_status_badge():
         badges=[{"text": "热", "color": "#ff9406"}])
     payload = _current_item(item, rank=1, board_key="hot")
     assert payload["extra"] == {"badges": [{"text": "热", "color": "#ff9406"}]}
+
+
+@pytest.mark.parametrize(("site", "kind", "params"), [
+    ("juejin", "6809637769959178254", {}),
+    ("history", "hot", {"month": "12"}),
+    ("history", "hot", {"day": "15"}),
+])
+async def test_dynamic_scheduler_board_keys_round_trip(tmp_path, site, kind, params):
+    from whats_hot_api.registry import discover_and_register_routes, fetch_service
+    from whats_hot_api.scheduler.config import _parse_job
+
+    discover_and_register_routes()
+    job = _parse_job(dict(id="job", site=site, type=kind, params=params), fetch_service)
+    service = _ContractFetchService()
+    service.sources[site] = fetch_service.describe_source(site)
+    history = _RecordingHistoryService()
+    target = {"site": site, "boardKey": job.board_key}
+    async with _history_contract_client(tmp_path, service, history) as client:
+        current = await client.post("/api/v1/current", json=target)
+        page = await client.get("/api/v1/history", params=target)
+        source = await client.get(f"/api/v1/sources/{site}")
+    assert source.json()["data"]["dimensions"][0]["dynamic"]
+    assert current.status_code == page.status_code == 200
+    assert service.requests[0].path_type == kind
+    assert service.requests[0].params == params
+    assert history.calls[0][2]["board_key"] == job.board_key
+
+
+async def test_history_timeout_is_retryable(tmp_path):
+    from whats_hot_api.history.errors import HistoryQueryTimeoutError
+
+    class TimeoutHistory(_RecordingHistoryService):
+        async def call(self, *args, **kwargs):
+            raise HistoryQueryTimeoutError("deadline exceeded")
+
+    async with _history_contract_client(tmp_path, _ContractFetchService(), TimeoutHistory()) as client:
+        response = await client.get("/api/v1/history")
+    assert response.status_code == 503
+    assert response.json()["error"]["retryable"] is True

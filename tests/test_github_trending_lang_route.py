@@ -200,3 +200,28 @@ def test_removed_languages_are_gone():
     assert {"codeql", "smarty"}.isdisjoint(boards)
     assert list(boards) == list(github_trending_lang.LANGUAGES)
     assert next(iter(boards)) == "python"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+async def test_cached_board_round_trip(monkeypatch, empty):
+    from whats_hot_api.utils.cache import DualCache
+
+    cache = DualCache()
+    monkeypatch.setattr(github_trending_lang.config, "REDIS_HOST", "")
+    monkeypatch.setattr(github_trending_lang, "cache", cache)
+    calls = []
+
+    async def fake_get(**kwargs):
+        calls.append(kwargs["cache_key"])
+        page = _trending_page(
+            "Trending Python repositories on GitHub today",
+            "" if empty else _article("o / r", "/o/r", "Example", "5"),
+            empty_marker=empty,
+        )
+        return RequestResult(False, "2026-12-14T00:00:00Z", page)
+
+    monkeypatch.setattr(github_trending_lang, "get", fake_get)
+    first = await github_trending_lang.handle_route(_request("python"))
+    cached = await github_trending_lang.handle_route(_request("python"))
+    assert len(calls) == 1 and calls[0].endswith(":raw-html")
+    assert cached == first.model_copy(update={"fromCache": True})

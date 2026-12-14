@@ -75,6 +75,9 @@ class SchedulerDuckDBWriter:
                 self.path,
                 database_existed=database_existed,
             ).run()
+            # The daemon owns this database exclusively. A running row from
+            # a previous owner cannot still be active after restart.
+            self.interrupt_runs()
         except Exception:
             self._connection.close()
             raise
@@ -83,6 +86,19 @@ class SchedulerDuckDBWriter:
         if checkpoint:
             self._connection.execute("CHECKPOINT")
         self._connection.close()
+
+    def interrupt_runs(self, run_key: str | None = None) -> None:
+        # A capture already enqueued before cancellation may have committed.
+        # Its success must win over the later cancellation notification.
+        self._connection.execute(
+            """
+            UPDATE scheduler_runs
+            SET status = 'failed', finished_at = ?, error_code = 'SCHEDULER_STOPPED',
+                error_message = 'Scheduler stopped before the run completed.'
+            WHERE status = 'running' AND (? IS NULL OR run_key = ?)
+            """,
+            [datetime.now(UTC), run_key, run_key],
+        )
 
     def record_run_started(self, run: RunStart) -> None:
         existing = self._connection.execute(
@@ -95,6 +111,7 @@ class SchedulerDuckDBWriter:
                     """
                     UPDATE scheduler_runs
                     SET status = 'running',
+                        finished_at = NULL,
                         attempt = ?,
                         error_code = NULL,
                         error_message = NULL

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -33,12 +33,14 @@ from whats_hot_api.fetch import (
     SourceDescriptor,
     canonical_board_key,
 )
+from whats_hot_api.fetch.identity import dimension_choices
 from whats_hot_api.history.errors import (
     HistoryCursorError,
     HistoryCursorExpiredError,
     HistoryDisabledError,
     HistoryError,
     HistoryQueryError,
+    HistoryQueryTimeoutError,
     HistoryRangeError,
     HistoryUnavailableError,
 )
@@ -554,7 +556,7 @@ def _source_detail(descriptor: SourceDescriptor) -> dict[str, Any]:
 def _source_dimensions(descriptor: SourceDescriptor) -> list[dict[str, Any]]:
     dimensions: list[dict[str, Any]] = []
     for key, metadata in (descriptor.params or {}).items():
-        choices = _dimension_choices(metadata)
+        choices = dimension_choices(metadata)
         label: str | None = None
         if isinstance(metadata, str):
             label = metadata
@@ -565,7 +567,7 @@ def _source_dimensions(descriptor: SourceDescriptor) -> list[dict[str, Any]]:
                 "key": key,
                 "label": label,
                 "location": "path" if key == "type" else "query",
-                "dynamic": not bool(choices),
+                "dynamic": not choices or (key == "type" and not descriptor.validate_type),
                 "options": [
                     {"value": value, "label": choice_label}
                     for value, choice_label in choices
@@ -580,7 +582,7 @@ def _boards_for(descriptor: SourceDescriptor) -> tuple[BoardTarget, ...]:
     dimensions: list[tuple[str, list[tuple[str, str]]]] = []
     ordered_names = sorted(declared, key=lambda name: (name != "type", name))
     for name in ordered_names:
-        choices = _dimension_choices(declared[name])
+        choices = dimension_choices(declared[name])
         if choices:
             dimensions.append((name, choices))
 
@@ -620,17 +622,6 @@ def _boards_for(descriptor: SourceDescriptor) -> tuple[BoardTarget, ...]:
             )
         )
     return tuple(boards)
-
-
-def _dimension_choices(metadata: Any) -> list[tuple[str, str]]:
-    if not isinstance(metadata, Mapping):
-        return []
-    choices = metadata.get("type")
-    if isinstance(choices, Mapping):
-        return [(str(value), str(label)) for value, label in choices.items()]
-    if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)):
-        return [(str(value), str(value)) for value in choices]
-    return []
 
 
 def _resolve_board(
@@ -736,8 +727,11 @@ def _dynamic_board(
 ) -> BoardTarget | None:
     declared = descriptor.params or {}
     dynamic_dimensions = {
-        name for name, metadata in declared.items() if not _dimension_choices(metadata)
+        name for name, metadata in declared.items() if not dimension_choices(metadata)
     }
+    if not descriptor.validate_type and "type" in declared:
+        # A dynamic route may advertise seed values (e.g. Juejin categories).
+        dynamic_dimensions.add("type")
     if not dynamic_dimensions or board_key == "hot":
         return None
     try:
@@ -756,14 +750,16 @@ def _dynamic_board(
     has_type = "type" in raw
     path_type = raw.pop("type", descriptor.default_type)
     required_params = set(declared) - {"type"}
-    if set(raw) != required_params:
+    # The scheduler fills finite defaults, but free-form dimensions may
+    # be omitted (e.g. history with just month or just day).
+    if not (required_params - dynamic_dimensions <= set(raw) <= required_params):
         return None
     if "type" in declared and not has_type:
         return None
     if descriptor.validate_type and path_type not in descriptor.types:
         return None
     for name, value in raw.items():
-        choices = _dimension_choices(declared[name])
+        choices = dimension_choices(declared[name])
         if choices and value not in {choice for choice, _label in choices}:
             return None
     try:
@@ -778,7 +774,7 @@ def _dynamic_board(
         return None
     return BoardTarget(
         board_key=canonical,
-        title=" · ".join(raw[name] for name in sorted(raw))[:200],
+        title=" · ".join(raw[name] for name in sorted(raw))[:200] or path_type[:200],
         kind=descriptor.category,
         path_type=path_type,
         params=raw,
@@ -948,6 +944,10 @@ def _as_contract_error(exc: Exception) -> BackendContractError:
             "INVALID_ARGUMENT",
             exc.message,
             status_code=400,
+        )
+    if isinstance(exc, HistoryQueryTimeoutError):
+        return BackendContractError(
+            "CAPABILITY_UNAVAILABLE", exc.message, status_code=503, retryable=True,
         )
     if isinstance(exc, HistoryQueryError):
         return BackendContractError(

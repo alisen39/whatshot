@@ -38,7 +38,7 @@ from starlette.requests import Request
 
 from whats_hot_api.models import ListItem, RouterData
 from whats_hot_api.utils.get_time import CHINA_TZ, get_time
-from whats_hot_api.utils.http_client import RequestResult, get
+from whats_hot_api.utils.http_client import CacheOnlyMiss, RequestResult, get
 
 ROUTE_NAME = "politics-media"
 
@@ -548,12 +548,15 @@ async def _get_chinadaily_epaper(no_cache: bool) -> _Fetch:
     """入口 /china 301 到 2021-05-21(原站"最新"指向错误),从北京时间今天往前逐日
     找第一个有文章的日期;周日不出报(页面日历脚本的规则),跳过;最多回看 7 天。"""
     day = datetime.now(CHINA_TZ).date()
+    miss = None
     for _ in range(8):
         if day.weekday() != 6:
             url = f"{_EPAPER}{day:%Y-%m}/{day:%d}"
             result: RequestResult | None = None
             try:
                 result = await _fetch_html(url, no_cache)
+            except CacheOnlyMiss as exc:
+                miss = exc  # A previous issue may still be cached.
             except Exception:  # noqa: BLE001 - 当天版面还没生成(404 等)时退到前一期
                 result = None
             if result is not None and _html(result):
@@ -561,6 +564,8 @@ async def _get_chinadaily_epaper(no_cache: bool) -> _Fetch:
                 if items:
                     return *_meta(result), items
         day -= timedelta(days=1)
+    if miss is not None:
+        raise miss
     raise RuntimeError("chinadaily epaper has no articles in the last 7 days")
 
 

@@ -456,3 +456,54 @@ def test_daemon_without_storage_does_not_require_history_dependencies(
 
     assert len(launched) == 1
     assert config.storage.path.parent.exists() is False
+
+
+async def test_timed_out_waiter_neither_interrupts_nor_runs(tmp_path):
+    import threading
+
+    from whats_hot_api.history.errors import HistoryQueryTimeoutError
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    events = []
+
+    class Reader:
+        def slow(self):
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=3)
+
+        def fast(self):
+            events.append("fast")
+
+        def interrupt(self):
+            events.append("interrupt")
+
+        def close(self):
+            pass
+
+    actor = HistoryQueryActor(tmp_path / "unused", timeout_seconds=2)
+    actor._reader = Reader()
+    actor._executor = ThreadPoolExecutor(max_workers=1)
+    owner = asyncio.create_task(actor.call("slow"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        actor._timeout_seconds = 0.02
+        with pytest.raises(HistoryQueryTimeoutError):
+            await asyncio.wait_for(actor.call("fast"), 0.5)
+        assert events == [] and not owner.done()
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert events == ["interrupt"]
+        # Even after the owner left, the worker is still unwinding.
+        with pytest.raises(HistoryQueryTimeoutError):
+            await asyncio.wait_for(actor.call("fast"), 0.5)
+        release.set()
+        actor._timeout_seconds = 1
+        await actor.call("fast")
+        assert events == ["interrupt", "fast"]
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+        await actor.stop()

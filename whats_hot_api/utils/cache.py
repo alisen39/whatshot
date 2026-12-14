@@ -4,6 +4,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
@@ -19,9 +20,10 @@ except ImportError:
 
 
 class CacheData:
-    __slots__ = ("update_time", "data")
+    __slots__ = ("update_time", "data", "from_redis")
 
-    def __init__(self, update_time: str, data: Any):
+    def __init__(self, update_time: str, data: Any, *, from_redis: bool = False):
+        self.from_redis = from_redis
         self.update_time = update_time
         self.data = data
 
@@ -39,6 +41,7 @@ class DualCache:
     def __init__(self) -> None:
         self._memory: OrderedDict[str, _MemoryEntry] = OrderedDict()
         self._redis: aioredis.Redis | None = None  # type: ignore[name-defined]
+        self._probing: asyncio.Event | None = None
         self._redis_available = False
         self._redis_tried = False
         # After a failed ping, the next attempt waits until this monotonic time; inf = no retry.
@@ -71,14 +74,18 @@ class DualCache:
             return
         self._purge_expired_memory()
         self._memory[key] = _MemoryEntry(
-            value=value,
+            value=CacheData(value.update_time, value.data) if value.from_redis else value,
             expires_at=monotonic() + ttl,
         )
         self._memory.move_to_end(key)
         while len(self._memory) > self._max_memory_size:
             self._memory.popitem(last=False)
 
-    async def _ensure_redis(self) -> None:
+    async def _ensure_redis(self, *, wait_for_probe: bool = False) -> None:
+        # Reads may use local data during a probe. Latest writers must not
+        # silently skip Redis just because another writer is connecting.
+        while wait_for_probe and self._probing is not None:
+            await self._probing.wait()
         if self._redis_tried and monotonic() < self._redis_retry_at:
             return
         self._redis_tried = True
@@ -87,6 +94,7 @@ class DualCache:
             return
         if not config.REDIS_HOST:
             return
+        self._probing = asyncio.Event()
         try:
             if self._redis is None:
                 self._redis = aioredis.Redis(
@@ -99,10 +107,18 @@ class DualCache:
             await asyncio.wait_for(self._redis.ping(), timeout=2)
             self._redis_available = True
             logger.info("📦 [Redis] connected successfully.")
+        except asyncio.CancelledError:
+            # A cancelled probe must not leave the in-progress sentinel set.
+            self._redis_available = False
+            self._redis_tried = False
+            raise
         except Exception as e:
             self._redis_available = False
             self._redis_retry_at = monotonic() + self._redis_retry_seconds
             logger.error(f"📦 [Redis] connection failed: {e}")
+        finally:
+            self._probing.set()
+            self._probing = None
 
     async def get(self, key: str) -> CacheData | None:
         await self._ensure_redis()
@@ -116,8 +132,9 @@ class DualCache:
                         return CacheData(
                             update_time=obj["updateTime"],
                             data=base64.b64decode(obj["dataBase64"]),
+                            from_redis=True,
                         )
-                    return CacheData(update_time=obj["updateTime"], data=obj["data"])
+                    return CacheData(update_time=obj["updateTime"], data=obj["data"], from_redis=True)
             except Exception as e:
                 logger.error(f"📦 [Redis] get error: {e}")
         return self._get_memory(key)
@@ -144,6 +161,50 @@ class DualCache:
                 logger.error(f"📦 [Redis] set error: {e}")
         self._set_memory(key, value, ttl_seconds)
         logger.info(f"💾 [NodeCache] {key} has been cached")
+
+    async def set_latest(self, key: str, value: CacheData, ttl: int) -> None:
+        """Publish JSON snapshots in observation order across processes and the LRU."""
+        def timestamp(raw: str) -> datetime:
+            dt = datetime.fromisoformat(raw)
+            return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+        observed = timestamp(value.update_time)
+
+        def newer(raw: str) -> bool:
+            try:
+                return timestamp(raw) > observed
+            except (ValueError, TypeError):
+                return False
+
+        await self._ensure_redis(wait_for_probe=True)
+        if self._redis_available and self._redis:
+            try:
+                payload = orjson.dumps({"updateTime": value.update_time, "data": value.data})
+
+                async def publish(pipe: Any) -> bool:
+                    previous = await pipe.get(key)
+                    if previous:
+                        try:
+                            stored = orjson.loads(previous)
+                        except orjson.JSONDecodeError:
+                            stored = None
+                        if isinstance(stored, dict) and newer(stored.get("updateTime")):
+                            return False
+                    pipe.multi()
+                    pipe.set(key, payload, ex=ttl)
+                    return True
+
+                # Redis retries WATCH conflicts with a new read. Limit elapsed
+                # time, not the number of writers allowed to win a race.
+                async with asyncio.timeout(2):
+                    if not await self._redis.transaction(publish, key, value_from_callable=True):
+                        return
+                logger.info(f"💾 [REDIS] {key} has been cached")
+            except Exception as exc:
+                logger.error(f"📦 [Redis] latest snapshot write failed: {exc}")
+        local = self._get_memory(key)
+        if local is None or not newer(local.update_time):
+            self._set_memory(key, value, ttl)
 
     async def delete(self, key: str) -> None:
         await self._ensure_redis()

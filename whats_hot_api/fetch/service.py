@@ -28,7 +28,7 @@ from whats_hot_api.fetch.errors import (
     FetchTypeNotFoundError,
     FetchUpstreamError,
 )
-from whats_hot_api.fetch.identity import BoardIdentityError, canonical_board_key
+from whats_hot_api.fetch.identity import BoardIdentityError, canonical_board_key, dimension_choices
 from whats_hot_api.fetch.models import (
     CachePolicy,
     FetchRequest,
@@ -261,6 +261,13 @@ class FetchService:
                 },
             ) from exc
 
+        for name, value in request.params.items():
+            choices = dimension_choices((descriptor.params or {}).get(name))
+            if choices and value not in {key for key, _ in choices}:
+                raise FetchInvalidRequestError(
+                    f"Invalid value for board dimension '{name}'.",
+                    details={"site": request.site, "dimension": name},
+                )
         return spec, descriptor
 
     @staticmethod

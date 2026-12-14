@@ -28,7 +28,7 @@ from whats_hot_api.fetch import (
     FetchService,
     canonical_board_key,
 )
-from whats_hot_api.history.errors import HistoryDisabledError, HistoryError
+from whats_hot_api.history.errors import HistoryDisabledError, HistoryError, HistoryQueryTimeoutError
 from whats_hot_api.scheduler.application import SchedulerError
 from whats_hot_api.scheduler.config import AppConfig
 
@@ -250,7 +250,10 @@ def create_daemon_app(
                     "message": exc.message,
                 }
             },
-            status_code=409 if isinstance(exc, HistoryDisabledError) else 400,
+            status_code=(
+                503 if isinstance(exc, HistoryQueryTimeoutError)
+                else 409 if isinstance(exc, HistoryDisabledError) else 400
+            ),
         )
 
     @app.exception_handler(FetchError)

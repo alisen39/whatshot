@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from whats_hot_api.fetch import FetchService, canonical_board_key
+from whats_hot_api.fetch.identity import dimension_choices
 
 
 class SchedulerConfigError(ValueError):
@@ -300,29 +301,13 @@ def _parse_job(raw: Any, fetch_service: FetchService) -> SchedulerJob:
             f"Job '{job_id}' has unknown params: {sorted(unknown_params)}"
         )
     for key, param_meta in declared.items():
-        if key == "type" or key in params or not isinstance(param_meta, Mapping):
+        if key == "type":
             continue
-        choices = param_meta.get("type")
-        if isinstance(choices, Mapping) and choices:
-            params[key] = str(next(iter(choices)))
-        elif isinstance(choices, (list, tuple)) and choices:
-            params[key] = str(choices[0])
-    for key, value in params.items():
-        param_meta = declared.get(key)
-        if isinstance(param_meta, Mapping):
-            choices = param_meta.get("type")
-            if isinstance(choices, Mapping) and value not in {
-                str(item) for item in choices
-            }:
-                raise SchedulerConfigError(
-                    f"Job '{job_id}' has invalid {key}={value!r}."
-                )
-            if isinstance(choices, (list, tuple)) and value not in {
-                str(item) for item in choices
-            }:
-                raise SchedulerConfigError(
-                    f"Job '{job_id}' has invalid {key}={value!r}."
-                )
+        choices = dimension_choices(param_meta)
+        if choices:
+            value = params.setdefault(key, choices[0][0])
+            if value not in {option for option, _ in choices}:
+                raise SchedulerConfigError(f"Job '{job_id}' has invalid {key}={value!r}.")
     return SchedulerJob(
         id=job_id,
         site=site,

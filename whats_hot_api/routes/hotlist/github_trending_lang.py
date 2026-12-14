@@ -11,7 +11,7 @@ from starlette.requests import Request
 from whats_hot_api.config import config
 from whats_hot_api.models import ListItem, RouterData
 from whats_hot_api.utils.cache import CacheData, cache
-from whats_hot_api.utils.http_client import get
+from whats_hot_api.utils.http_client import CacheOnlyMiss, get
 from whats_hot_api.utils.logger import logger
 
 ROUTE_NAME = "github-trending-lang"
@@ -170,16 +170,18 @@ async def _get_list(type_param: str, range_param: str, no_cache: bool) -> dict:
         )
     url = f"https://github.com/trending/{LANGUAGES[type_param][1]}?since={range_param}"
 
+    # Older releases stored both HTML and intermediate repo dictionaries at url.
+    parsed_key = f"{url}:items-v1"
     if not no_cache:
-        cached = await cache.get(url)
+        cached = await cache.get(parsed_key)
         if cached:
             logger.info("💾 [CACHE] The request is cached")
             return {
                 "from_cache": True,
                 "update_time": cached.update_time,
-                "data": cached.data or [],
+                "data": [ListItem.model_validate(row) for row in cached.data["items"]],
                 "link": url,
-                "message": None,
+                "message": cached.data["message"],
             }
 
     headers = {
@@ -191,7 +193,10 @@ async def _get_list(type_param: str, range_param: str, no_cache: bool) -> dict:
     last_error: Exception | None = None
     for i in range(max_retries):
         try:
-            result = await get(url=url, no_cache=True, response_type="text", headers=headers)
+            result = await get(
+                url=url, no_cache=True, response_type="text", headers=headers,
+                cache_key=f"{url}:raw-html",
+            )
             page = result.data
             _verify_language_page(page, type_param, range_param, url)
 
@@ -218,9 +223,6 @@ async def _get_list(type_param: str, range_param: str, no_cache: bool) -> dict:
             if not repos and NO_TRENDING not in page:
                 raise RuntimeError(f"GitHub page structure changed: no repositories parsed ({url})")
 
-            update_time = datetime.now(UTC).isoformat()
-            await cache.set(url, CacheData(update_time=update_time, data=repos), config.HOTLIST_CACHE_TTL)
-            logger.info("✅ request was successful")
             data = [
                 ListItem(
                     id=v["path"],
@@ -238,13 +240,25 @@ async def _get_list(type_param: str, range_param: str, no_cache: bool) -> dict:
             message = None
             if not repos:
                 message = f"GitHub 当前没有 {LANGUAGES[type_param][0]} 的 Trending 仓库"
+            update_time = result.update_time if result.from_cache else datetime.now(UTC).isoformat()
+            if not result.from_cache:
+                await cache.set(
+                    parsed_key,
+                    CacheData(update_time, {
+                        "items": [item.model_dump(mode="json", exclude_none=True) for item in data],
+                        "message": message,
+                    }),
+                    config.HOTLIST_CACHE_TTL,
+                )
             return {
-                "from_cache": False,
+                "from_cache": result.from_cache,
                 "update_time": update_time,
                 "data": data,
                 "link": url,
                 "message": message,
             }
+        except CacheOnlyMiss:
+            raise
         except Exception as e:
             last_error = e
             logger.error(f"❌ [ERROR] attempt {i + 1} failed: {e}")

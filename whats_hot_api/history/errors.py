@@ -21,6 +21,10 @@ class HistoryQueryError(HistoryError):
     code = "HISTORY_QUERY_ERROR"
 
 
+class HistoryQueryTimeoutError(HistoryQueryError):
+    code = "HISTORY_QUERY_TIMEOUT"
+
+
 class HistoryCursorError(HistoryQueryError):
     code = "INVALID_HISTORY_CURSOR"
 
