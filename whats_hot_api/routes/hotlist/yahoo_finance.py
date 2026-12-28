@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from typing import Any
@@ -9,11 +10,12 @@ from urllib.parse import quote, urlsplit
 from bs4 import BeautifulSoup
 from starlette.requests import Request
 
-from whats_hot_api.config import config
-from whats_hot_api.models import ListItem, RouterData
-from whats_hot_api.utils.feed import parse_feed
-from whats_hot_api.utils.http_client import get
 from whats_hot_api.backfill import unsupported
+from whats_hot_api.config import config
+from whats_hot_api.models import ListItem, NewsFlashItem, RouterData
+from whats_hot_api.utils.get_time import get_time
+from whats_hot_api.utils.http_client import get
+from whats_hot_api.utils.newsflash import strip_html
 
 ROUTE_NAME = "yahoo-finance"
 
@@ -83,6 +85,7 @@ async def handle_route(request: Request, no_cache: bool = False) -> RouterData:
         list_data = await _get_market_table(selected, no_cache)
     return RouterData(
         **ROUTE_META,
+        kind="newsflash" if selected == "news" else "hotlist",
         type=type_map[selected],
         total=len(list_data["data"]),
         fromCache=list_data["from_cache"],
@@ -91,32 +94,64 @@ async def handle_route(request: Request, no_cache: bool = False) -> RouterData:
     )
 
 
-def _normalize_news(list_data: dict[str, Any]) -> dict[str, Any]:
-    data: list[ListItem] = []
-    seen_urls: set[str] = set()
-    for item in list_data.get("data") or []:
-        if not isinstance(item, ListItem):
-            return {**list_data, "data": []}
-        parsed = urlsplit(item.url)
-        canonical_url = (
-            f"{parsed.scheme.casefold()}://{parsed.netloc.casefold()}"
-            f"{parsed.path.rstrip('/') or '/'}"
-        )
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.netloc
-            or canonical_url in seen_urls
-        ):
+_NEWS_URL = "https://finance.yahoo.com/topic/latest-news/"
+
+
+def _page_data(soup: BeautifulSoup, selector: str):
+    for script in soup.select(selector):
+        try:
+            yield json.loads(json.loads(script.get_text())["body"])
+        except (ValueError, TypeError, KeyError):
             continue
-        seen_urls.add(canonical_url)
-        item_id = "yf-" + hashlib.sha256(canonical_url.encode()).hexdigest()[:24]
-        data.append(item.model_copy(update={"id": item_id}))
-    return {**list_data, "data": data}
+
+
+def _news_edges(soup: BeautifulSoup) -> list:
+    selector = 'script[data-sveltekit-fetched][data-url^="https://nexus-finance-prod.media.yahoo.com/"]'
+    if soup.h1 and soup.h1.get_text(strip=True) == "Latest News":
+        for payload in _page_data(soup, selector):
+            try:
+                edges = payload["data"]["lightyearList"]["main"]["edges"]
+            except (KeyError, TypeError):
+                continue
+            if isinstance(edges, list):
+                return edges
+    raise ValueError("Yahoo Finance Latest News stream missing")
 
 
 async def _get_news(no_cache: bool) -> dict[str, Any]:
-    result = await get(url="https://finance.yahoo.com/news/rssindex", no_cache=no_cache, response_type="text", headers={**_HEADERS, "Accept": "application/rss+xml,application/xml,text/xml"})
-    return _normalize_news({"from_cache": result.from_cache, "update_time": result.update_time, "data": parse_feed(result.data)})
+    result = await get(
+        url=_NEWS_URL, no_cache=no_cache, ttl=config.NEWSFLASH_CACHE_TTL,
+        response_type="text", headers={**_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+    )
+    data: list[NewsFlashItem] = []
+    seen_urls: set[str] = set()
+    for edge in _news_edges(BeautifulSoup(result.data, "lxml")):
+        try:
+            asset = edge["node"]["asset"]
+            info = asset["contentAttributes"]
+            url = info["clickthroughUrl"]
+            title = strip_html(asset["title"])
+            content = strip_html(info["summary"])
+            published = get_time(info["pubDate"])
+        except (KeyError, TypeError):
+            continue
+        if not isinstance(url, str) or not title or not content or not published or asset.get("isPremiumNews"):
+            continue
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "finance.yahoo.com" or not parsed.path:
+            continue
+        canonical_url = f"https://finance.yahoo.com{parsed.path.rstrip('/')}"
+        if canonical_url in seen_urls:
+            continue
+        seen_urls.add(canonical_url)
+        item_id = "yf-" + hashlib.sha256(canonical_url.encode()).hexdigest()[:24]
+        data.append(NewsFlashItem(
+            id=item_id, title=title, content=content, contentStatus="summary",
+            timestamp=published, url=url,
+        ))
+    if not data:
+        raise ValueError("Yahoo Finance Latest News has no public summaries")
+    return {"from_cache": result.from_cache, "update_time": result.update_time, "data": data}
 
 
 async def _get_market_table(board_type: str, no_cache: bool) -> dict[str, Any]:
@@ -132,16 +167,43 @@ async def _get_market_table(board_type: str, no_cache: bool) -> dict[str, Any]:
             "Accept": "text/html,application/xhtml+xml",
         },
     )
+    items = _parse_market_table(result.data, board_type, heading, active_tab_id)
+    if not items:
+        raise ValueError(f"Yahoo Finance {board_type} returned an incomplete market table")
     return {
         "from_cache": result.from_cache,
         "update_time": result.update_time,
-        "data": _parse_market_table(result.data, board_type, heading, active_tab_id),
+        "data": items,
     }
 
 
 def _parse_trending(html_text: object) -> list[ListItem]:
     _, heading, active_tab_id = _MARKET_TYPES["trending"]
     return _parse_market_table(html_text, "trending", heading, active_tab_id)
+
+
+def _is_complete_short_table(soup: BeautifulSoup, board_type: str, count: int) -> bool:
+    # 涨跌榜可能不足一页。只接受与本榜首屏记录数及总数一致的短表。
+    expected = {
+        "day-gainers": "DAY_GAINERS",
+        "day-losers": "DAY_LOSERS",
+        "52-week-gainers": "FIFTY_TWO_WK_GAINERS",
+        "52-week-losers": "FIFTY_TWO_WK_LOSERS",
+    }.get(board_type)
+    if not expected or not count:
+        return False
+    for payload in _page_data(soup, "script[data-sveltekit-fetched][data-url*='/finance/screener/']"):
+        try:
+            result = payload["finance"]["result"][0]
+            if (
+                result["canonicalName"] == expected
+                and result["start"] == 0
+                and result["count"] == result["total"] == count
+            ):
+                return True
+        except (TypeError, KeyError, IndexError):
+            continue
+    return False
 
 
 def _parse_market_table(
@@ -157,8 +219,12 @@ def _parse_market_table(
     table = soup.select_one("[data-testid='markets-table-wrapper'] table")
     rows = table.select("tbody tr[data-testid='data-table-v2-row']") if table else []
     minimum_rows = _TRENDING_MIN_ROWS if board_type == "trending" else _MAX_ITEMS
-    if heading not in headings or len(rows) < minimum_rows:
+    if heading not in headings:
         return []
+    if len(rows) < minimum_rows:
+        if not _is_complete_short_table(soup, board_type, len(rows)):
+            return []
+        minimum_rows = len(rows)
 
     data: list[ListItem] = []
     seen_symbols: set[str] = set()
@@ -166,11 +232,11 @@ def _parse_market_table(
         symbol_node = row.select_one("td[data-testid-cell='ticker'] a[href]")
         name_node = row.select_one("td[data-testid-cell='companyshortname.raw']")
         price_node = row.select_one(
-            "td[data-testid-cell='intradayprice'] span[data-testid='change']"
+            "td[data-testid-cell='full_day_price'] span[data-testid='change']"
         )
         change_node = row.select_one(
-            "td[data-testid-cell='intradayprice'] "
-            "fin-streamer[data-field='regularMarketChangePercent'][data-value]"
+            "td[data-testid-cell='full_day_price'] "
+            "fin-streamer[data-field='fulldayChangePercent'][data-value]"
         )
         symbol = _text(symbol_node.get_text(" ", strip=True) if symbol_node else "").upper()
         name = _text(name_node.get_text(" ", strip=True) if name_node else "")
@@ -323,5 +389,5 @@ def _compact_number(value: int) -> str:
 
 # Backfill capability; see whats_hot_api/backfill.py.
 BACKFILL = {
-    "*": unsupported("现有及替代 RSS 404，网页 API 401；历史链路未判定（D）。"),
+    "*": unsupported("仅采集 Latest News 首屏和实时行情快照。"),
 }

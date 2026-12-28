@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -53,9 +54,9 @@ def _market_html(
         <tr data-testid="data-table-v2-row">
           <td data-testid-cell="ticker"><a href="/quote/{row['symbol']}/">{row['symbol']}</a></td>
           <td data-testid-cell="companyshortname.raw">{row['shortName']}</td>
-          <td data-testid-cell="intradayprice">
+          <td data-testid-cell="full_day_price">
             <span data-testid="change">{row['regularMarketPrice']}</span>
-            <fin-streamer data-field="regularMarketChangePercent"
+            <fin-streamer data-field="fulldayChangePercent"
               data-value="{row['regularMarketChangePercent']}"></fin-streamer>
           </td>
           <td data-testid-cell="dayvolume">1.00M</td>
@@ -75,20 +76,57 @@ def _market_html(
     """
 
 
+def _news_html():
+    def edge(path, premium=False):
+        return {"node": {"asset": {
+            "title": "Story", "isPremiumNews": premium,
+            "contentAttributes": {
+                "clickthroughUrl": "https://finance.yahoo.com/news/" + path,
+                "summary": "Market summary", "pubDate": "2026-07-18T00:00:00Z",
+            },
+        }}}
+
+    edges = [edge("first/?src=a"), edge("first?src=b"), edge("second"), edge("premium", True)]
+    body = json.dumps({"data": {"lightyearList": {"main": {"edges": edges}}}})
+    return (
+        '<h1>Latest News</h1><script data-sveltekit-fetched '
+        'data-url="https://nexus-finance-prod.media.yahoo.com/">'
+        + json.dumps({"body": body}) + "</script>"
+    )
+
+
 @pytest.mark.asyncio
-async def test_yahoo_finance_preserves_existing_news_default(monkeypatch):
+@pytest.mark.parametrize("board", [None, "news"])
+async def test_yahoo_finance_preserves_existing_news_default(monkeypatch, board):
     async def fake_get(**kwargs):
-        assert kwargs["url"] == "https://finance.yahoo.com/news/rssindex"
+        assert kwargs["url"] == "https://finance.yahoo.com/topic/latest-news/"
         assert kwargs["no_cache"] is True
-        return RequestResult(False, "2026-07-18T00:00:00+00:00", "<rss><channel><item><guid>same</guid><title>First story</title><link>https://example.com/news/first/?src=same</link></item><item><guid>same</guid><title>Second story</title><link>https://example.com/news/second/?src=same</link></item></channel></rss>")
+        assert kwargs["response_type"] == "text"
+        assert kwargs["ttl"] == yahoo_finance.config.NEWSFLASH_CACHE_TTL
+        return RequestResult(False, "2026-07-18T01:00:00+00:00", _news_html())
 
     monkeypatch.setattr(yahoo_finance, "get", fake_get)
-    result = await yahoo_finance.handle_route(_request(), True)
-
+    result = await yahoo_finance.handle_route(_request(board), True)
+    assert result.kind == "newsflash"
     assert result.type == "财经新闻"
     assert result.total == 2
     assert len({item.id for item in result.data}) == 2
     assert all(item.id.startswith("yf-") for item in result.data)
+    assert result.data[0].content == "Market summary"
+    assert result.data[0].contentStatus == "summary"
+    assert result.data[0].timestamp == 1784332800000
+    assert result.updateTime == "2026-07-18T01:00:00+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("html", ["<h1>Sign in</h1>", _news_html().replace("Market summary", "")])
+async def test_yahoo_finance_rejects_missing_news(monkeypatch, html):
+    async def fake_get(**kwargs):
+        return RequestResult(False, "2026-07-18T01:00:00+00:00", html)
+
+    monkeypatch.setattr(yahoo_finance, "get", fake_get)
+    with pytest.raises(ValueError, match="Latest News"):
+        await yahoo_finance.handle_route(_request("news"), True)
 
 
 @pytest.mark.asyncio
@@ -175,3 +213,25 @@ def test_yahoo_finance_non_trending_requires_complete_top_25():
         heading,
         tab_id,
     ) == []
+
+@pytest.mark.parametrize("board", list(yahoo_finance._MARKET_TYPES))
+def test_market_table_preserves_source_order(board):
+    _, heading, tab = yahoo_finance._MARKET_TYPES[board]
+    parsed = yahoo_finance._parse_market_table(_market_html(board_type=board), board, heading, tab)
+    assert [item.id for item in parsed] == [f"STK{i}" for i in range(1, 26)]
+    assert "现价 101" in parsed[0].desc
+    assert "当日涨跌 +4.90%" in parsed[0].desc
+
+
+@pytest.mark.parametrize("override", [{}, {"total": 30}, {"canonicalName": "DAY_LOSERS"}, {"start": 1}])
+def test_short_market_table_requires_complete_matching_screener(override):
+    board = "day-gainers"
+    _, heading, tab = yahoo_finance._MARKET_TYPES[board]
+    html = _market_html([_quote(i) for i in range(18)], board_type=board)
+    meta = {"canonicalName": "DAY_GAINERS", "start": 0, "count": 18, "total": 18, **override}
+    payload = json.dumps({"body": json.dumps({"finance": {"result": [meta]}})})
+    html += f'<script data-sveltekit-fetched data-url="/v1/finance/screener/predefined/saved">{payload}</script>'
+    result = yahoo_finance._parse_market_table(html, board, heading, tab)
+    assert len(result) == (0 if override else 18)
+    dirty = html.replace("fulldayChangePercent", "missing", 1)
+    assert not yahoo_finance._parse_market_table(dirty, board, heading, tab)
