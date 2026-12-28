@@ -209,8 +209,8 @@ async def test_wallstreetcn_lives_and_latest(monkeypatch):
     assert rec.calls[1]["params"]["cursor"] == "1791900001"
     assert rec.calls[1]["params"]["channel"] == "forex-channel"
 
-    flow = {"data": {"next_cursor": "NC", "items": [{"resource": {"id": 9, "title": "t", "display_time": 1791900000}}]}}
-    rec = Recorder(flow, {"data": {"next_cursor": "", "items": []}})
+    flow = {"code": 20000, "data": {"next_cursor": "NC", "items": [{"resource": {"id": 9, "title": "t", "content_short": "摘要", "display_time": 1791900000}}]}}
+    rec = Recorder(flow, {"code": 20000, "data": {"next_cursor": "", "items": []}})
     monkeypatch.setattr(wallstreetcn, "get", rec)
     first = await wallstreetcn.backfill_page("latest", {}, None)
     last = await wallstreetcn.backfill_page("latest", {}, first.next_cursor)

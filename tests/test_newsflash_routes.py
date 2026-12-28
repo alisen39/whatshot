@@ -230,13 +230,14 @@ async def test_wallstreetcn_uses_full_newsflash_model(monkeypatch):
 @pytest.mark.parametrize(
     ("board_type", "endpoint", "payload"),
     (
-        ("hot", "articles/hot", {"data": {"day_items": [{"id": 9, "title": "热门文章", "content_short": "摘要", "uri": "https://example.com/hot"}]}}),
-        ("latest", "information-flow", {"data": {"items": [{"resource": {"id": 10, "title": "最新文章", "content_short": "摘要", "uri": "https://example.com/latest"}}]}}),
+        ("hot", "articles/hot", {"code": 20000, "data": {"day_items": [{"id": 9, "title": "热门文章", "content_short": "摘要", "uri": "https://example.com/hot"}]}}),
+        ("latest", "information-flow", {"code": 20000, "data": {"items": [{"resource": {"id": 10, "title": "最新文章", "content_short": "摘要", "uri": "https://example.com/latest"}}]}}),
     ),
 )
 async def test_wallstreetcn_native_featured_boards_are_newsflash(monkeypatch, board_type, endpoint, payload):
     async def fake_get(**kwargs):
-        assert endpoint in kwargs["url"]
+        assert kwargs["url"] == f"https://api.wscn.net/apiv1/content/{endpoint}"
+        assert kwargs["no_cache"] is True
         return RequestResult(False, "wscn-update", payload)
 
     monkeypatch.setattr(wallstreetcn, "get", fake_get)
@@ -244,6 +245,37 @@ async def test_wallstreetcn_native_featured_boards_are_newsflash(monkeypatch, bo
     assert result.kind == "newsflash"
     assert result.type == {"hot": "最热", "latest": "最新"}[board_type]
     assert result.data[0].content == "摘要"
+
+
+@pytest.mark.asyncio
+async def test_wallstreetcn_hot_uses_matching_public_summaries_in_day_order(monkeypatch):
+    async def fake_get(**kwargs):
+        assert kwargs["no_cache"] and kwargs["response_type"] == "json"
+        if kwargs["url"].endswith("/hot"):
+            assert kwargs["params"] == {"period": "all"}
+            data = {"day_items": [{"id": i, "title": f"标题{i}"} for i in (12, 5)]}
+        else:
+            assert kwargs["params"] == {"extract": "1"}
+            article_id = int(kwargs["url"].rsplit("/", 1)[1])
+            data = {"id": article_id, "content_short": f"摘要{article_id}"}
+        return RequestResult(False, "wscn-update", {"code": 20000, "data": data})
+
+    monkeypatch.setattr(wallstreetcn, "get", fake_get)
+    result = await wallstreetcn.handle_route(_request(b"type=hot"), no_cache=True)
+    assert [(i.id, i.content, i.contentStatus) for i in result.data] == [
+        ("12", "摘要12", "summary"), ("5", "摘要5", "summary")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"code": 40000}, {"code": 20000, "data": {"items": [{"resource": {"id": 1, "title": "标题"}}]}}])
+async def test_wallstreetcn_rejects_invalid_or_title_only_flow(monkeypatch, payload):
+    async def fake_get(**kwargs):
+        return RequestResult(False, "wscn-update", payload)
+
+    monkeypatch.setattr(wallstreetcn, "get", fake_get)
+    with pytest.raises((ValueError, TypeError), match="wallstreetcn"):
+        await wallstreetcn.handle_route(_request(b"type=latest"), no_cache=True)
 
 
 @pytest.mark.asyncio

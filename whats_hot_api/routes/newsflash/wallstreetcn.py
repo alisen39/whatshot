@@ -1,7 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+
 from starlette.requests import Request
 
+from whats_hot_api.backfill import (
+    BackfillPage,
+    BackfillSpec,
+    BackfillStrategy,
+    decode_cursor,
+    encode_cursor,
+    payload_digest,
+    unsupported,
+)
 from whats_hot_api.config import config
 from whats_hot_api.models import NewsFlashItem, RouterData
 from whats_hot_api.utils.get_time import get_time
@@ -15,15 +26,6 @@ from whats_hot_api.utils.newsflash import (
     strip_html,
     text_or_none,
     to_int,
-)
-from whats_hot_api.backfill import (
-    BackfillPage,
-    BackfillSpec,
-    BackfillStrategy,
-    decode_cursor,
-    encode_cursor,
-    payload_digest,
-    unsupported,
 )
 
 ROUTE_NAME = "wallstreetcn"
@@ -149,12 +151,37 @@ async def _get_list(type_param: str, no_cache: bool, *, cursor: str | None = Non
     }
 
 
+async def _hot_articles(rows: list, no_cache: bool) -> list[dict]:
+    # 日榜只有标题和阅读量。按原榜顺序补公开摘要，限制同一时刻的详情请求数。
+    limit = asyncio.Semaphore(3)
+
+    async def with_summary(row: dict) -> dict:
+        if row.get("content_short") or row.get("content"):
+            return row
+        article_id = row.get("id")
+        if not isinstance(article_id, int) or "/member/" in str(row.get("uri")):
+            return {}
+        async with limit:
+            result = await get(
+                url=f"https://api.wscn.net/apiv1/content/articles/{article_id}",
+                params={"extract": "1"}, no_cache=no_cache,
+                ttl=config.NEWSFLASH_CACHE_TTL, response_type="json",
+            )
+        payload = result.data
+        article = payload.get("data") if isinstance(payload, dict) and payload.get("code") == 20000 else None
+        if not isinstance(article, dict) or article.get("id") != article_id:
+            raise ValueError("wallstreetcn article summary mismatch")
+        return {**row, "content_short": article.get("content_short")}
+
+    return await asyncio.gather(*(with_summary(row) for row in rows if isinstance(row, dict)))
+
+
 async def _get_featured_list(board_type: str, no_cache: bool, *, cursor: str | None = None) -> dict:
     if board_type == "hot":
-        url = "https://api-one.wallstcn.com/apiv1/content/articles/hot"
+        url = "https://api.wscn.net/apiv1/content/articles/hot"
         params = {"period": "all"}
     else:
-        url = "https://api-one.wallstcn.com/apiv1/content/information-flow"
+        url = "https://api.wscn.net/apiv1/content/information-flow"
         params = {"channel": "global-channel", "accept": "article", "limit": "30"}
         if cursor:
             # Older pages only answer on channel=global with action=upglide.
@@ -164,18 +191,24 @@ async def _get_featured_list(board_type: str, no_cache: bool, *, cursor: str | N
         url=url, params=params, no_cache=no_cache, ttl=config.NEWSFLASH_CACHE_TTL,
         response_type="json", headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Accept": "application/json"},
     )
-    raw = ((result.data or {}).get("data") or {}).get("day_items") if board_type == "hot" else ((result.data or {}).get("data") or {}).get("items") or []
+    payload = result.data
+    data = payload.get("data") if isinstance(payload, dict) and payload.get("code") == 20000 else None
+    raw = data.get("day_items" if board_type == "hot" else "items") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        raise TypeError("wallstreetcn invalid featured article list")
+    rows = await _hot_articles(raw, no_cache) if board_type == "hot" else raw
     items: list[NewsFlashItem] = []
-    for row in raw if isinstance(raw, list) else []:
-        resource = row.get("resource") if isinstance(row, dict) else None
-        source = resource if isinstance(resource, dict) else row if isinstance(row, dict) else {}
-        if source.get("type") == "live" or row.get("resource_type") in {"theme", "ad"}:
+    for row in rows:
+        if not isinstance(row, dict) or row.get("resource_type", "article") != "article":
+            continue
+        source = row.get("resource", row)
+        if not isinstance(source, dict) or source.get("type") == "live":
             continue
         item_id = source.get("id")
-        title = str(source.get("title") or source.get("content_short") or "").strip()
-        content = strip_html(source.get("content") or source.get("content_short")).strip() or title
+        title = str(source.get("title") or "").strip()
+        content = strip_html(source.get("content_short") or source.get("content"))
         uri = source.get("uri") or SOURCE_LINK
-        if not item_id or not title:
+        if not item_id or not title or not content:
             continue
         items.append(NewsFlashItem(
             id=str(item_id), title=title, content=content,
@@ -183,7 +216,9 @@ async def _get_featured_list(board_type: str, no_cache: bool, *, cursor: str | N
             tags=[list_type[board_type]["name"]], timestamp=get_time(source.get("display_time")),
             url=uri, mobileUrl=uri,
         ))
-    next_cursor = ((result.data or {}).get("data") or {}).get("next_cursor") if raw else None
+    if not items and (raw or not cursor):
+        raise ValueError("wallstreetcn featured list has no public summaries")
+    next_cursor = data.get("next_cursor") if raw else None
     return {"from_cache": result.from_cache, "update_time": result.update_time, "data": items,
             "raw": result.data, "next": next_cursor or None}
 

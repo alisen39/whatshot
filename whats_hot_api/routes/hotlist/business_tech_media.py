@@ -6,7 +6,7 @@
   （两端带双引号），照页面算法生成；实测服务端当前不校验它（board_api param_matrix）。
   热门文章榜单必须带 ``duration=259200``（72 小时窗口），不带返回 2014/2019 年旧文章；
   limit=20 对应「热门文章」完整榜单页 /hot 的首屏（推翻性验证后的口径）
-- 华尔街见闻：api-one.wallstcn.com。周排行取 ``articles/hot?period=all`` 响应里的
+- 华尔街见闻：api.wscn.net。周排行取 ``articles/hot?period=all`` 响应里的
   ``week_items``（PC 页面的「最热文章」组件只展示 day_items，week_items 在同一响应里）；
   早餐取 ``information-flow?channel=breakfast``，只保留 ``resource_type=article`` 的条目
 - 财富中文网：服务端渲染 HTML。头条 ``div.s1-box`` + ``li.news-item``；首页较新条目的
@@ -284,7 +284,7 @@ async def _get_tmtpost(board: str, no_cache: bool) -> dict:
 
 # ---------------------------------------------------------------- 华尔街见闻
 
-_WSCN_API = "https://api-one.wallstcn.com/apiv1/content"
+_WSCN_API = "https://api.wscn.net/apiv1/content"
 
 
 def _wscn_row(row: dict[str, Any]) -> ListItem | None:

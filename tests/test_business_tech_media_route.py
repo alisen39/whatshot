@@ -148,7 +148,7 @@ async def test_wallstreetcn_week_uses_week_items_not_day_items(monkeypatch):
     monkeypatch.setattr(route, "get", fake_get)
     result = await route.handle_route(_request("wallstreetcn-week"), no_cache=True)
 
-    assert captured["url"] == "https://api-one.wallstcn.com/apiv1/content/articles/hot"
+    assert captured["url"] == "https://api.wscn.net/apiv1/content/articles/hot"
     assert captured["params"] == {"period": "all"}
     assert result.data[0].id == "3782582"  # week_items，不是 PC 组件展示的 day_items
     assert result.data[0].hot == 255384
@@ -158,6 +158,9 @@ async def test_wallstreetcn_week_uses_week_items_not_day_items(monkeypatch):
 @pytest.mark.asyncio
 async def test_wallstreetcn_breakfast_keeps_articles_only(monkeypatch):
     async def fake_get(url, headers=None, params=None, no_cache=None, **kwargs):
+        assert url == "https://api.wscn.net/apiv1/content/information-flow"
+        assert params == {"channel": "breakfast", "accept": "article", "cursor": "", "limit": 20, "action": "upglide"}
+        assert no_cache is True
         payload = {
             "code": 20000,
             "data": {
